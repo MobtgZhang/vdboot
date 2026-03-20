@@ -1,0 +1,489 @@
+#!/bin/bash
+#
+# vdboot-install - Install vdboot to EFI System Partition
+#
+# Similar to grub-install, this tool copies vdboot.efi to the ESP
+# and optionally registers a UEFI boot entry.
+#
+# Usage:
+#   vdboot-install                         Install to auto-detected ESP
+#   vdboot-install --esp /boot/efi         Install to specified ESP
+#   vdboot-install --removable             Install as removable media (BOOTX64.EFI)
+#   vdboot-install --no-bootnumber         Skip UEFI boot entry registration
+#   vdboot-install --help
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+set -e
+
+VERSION="0.1.0"
+PROGNAME="$(basename "$0")"
+
+# Defaults
+ESP_DIR=""
+EFI_SOURCE=""
+INSTALL_DIR="EFI/vdboot"
+BOOTLOADER_ID="vdboot"
+CREATE_BOOT_ENTRY=1
+REMOVABLE=0
+FORCE=0
+VERBOSE=0
+DRY_RUN=0
+
+# ---------- Helpers ----------
+
+usage() {
+    cat << EOF
+Usage: $PROGNAME [OPTIONS]
+
+Install vdboot UEFI bootloader to the EFI System Partition.
+
+Options:
+  --esp DIR             ESP mount point (default: auto-detect)
+  --efi-source FILE     Path to vdboot.efi (default: ./build/vdboot.efi)
+  --bootloader-id NAME  Directory name under EFI/ (default: vdboot)
+  --removable           Install as removable media (to EFI/BOOT/BOOTX64.EFI)
+  --no-bootnumber       Don't create UEFI boot entry (efibootmgr)
+  --force               Overwrite existing installation
+  --dry-run             Show what would be done without doing it
+  -v, --verbose         Verbose output
+  -h, --help            Show this help
+  --version             Show version
+
+Examples:
+  sudo $PROGNAME
+  sudo $PROGNAME --esp /boot/efi
+  sudo $PROGNAME --removable
+  sudo $PROGNAME --efi-source /path/to/vdboot.efi --esp /mnt/esp
+EOF
+    exit 0
+}
+
+version() {
+    echo "$PROGNAME $VERSION"
+    exit 0
+}
+
+log() {
+    if [ "$VERBOSE" -eq 1 ]; then
+        echo "[INFO] $*"
+    fi
+}
+
+warn() {
+    echo "[WARN] $*" >&2
+}
+
+error() {
+    echo "[ERROR] $*" >&2
+    exit 1
+}
+
+run_cmd() {
+    if [ "$DRY_RUN" -eq 1 ]; then
+        echo "[DRY-RUN] $*"
+    else
+        log "Running: $*"
+        "$@"
+    fi
+}
+
+# ---------- ESP Detection ----------
+
+detect_esp() {
+    local candidates=(
+        "/boot/efi"
+        "/boot"
+        "/efi"
+    )
+
+    for path in "${candidates[@]}"; do
+        if mountpoint -q "$path" 2>/dev/null && [ -d "$path/EFI" ]; then
+            echo "$path"
+            return 0
+        fi
+    done
+
+    # Fallback: look for any vfat mount with EFI directory
+    if command -v findmnt &>/dev/null; then
+        local mounts
+        mounts=$(findmnt -n -o TARGET -t vfat 2>/dev/null)
+        while IFS= read -r mount; do
+            if [ -d "$mount/EFI" ]; then
+                echo "$mount"
+                return 0
+            fi
+        done <<< "$mounts"
+    fi
+
+    # Last resort: check for common paths even if not mounted
+    for path in "${candidates[@]}"; do
+        if [ -d "$path/EFI" ]; then
+            echo "$path"
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+detect_esp_disk() {
+    local esp_dir="$1"
+
+    if command -v findmnt &>/dev/null; then
+        local source
+        source=$(findmnt -n -o SOURCE "$esp_dir" 2>/dev/null)
+        if [ -n "$source" ]; then
+            # Extract disk (e.g., /dev/sda1 -> /dev/sda)
+            local disk
+            disk=$(echo "$source" | sed 's/[0-9]*$//')
+            local part
+            part=$(echo "$source" | grep -o '[0-9]*$')
+            echo "$disk:$part"
+            return 0
+        fi
+    fi
+
+    return 1
+}
+
+# ---------- Find EFI Source ----------
+
+find_efi_source() {
+    local script_dir
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    local project_dir
+    project_dir="$(dirname "$script_dir")"
+
+    local candidates=(
+        "$EFI_SOURCE"
+        "$project_dir/build/vdboot.efi"
+        "./build/vdboot.efi"
+        "/usr/lib/vdboot/vdboot.efi"
+        "/usr/share/vdboot/vdboot.efi"
+    )
+
+    for path in "${candidates[@]}"; do
+        if [ -n "$path" ] && [ -f "$path" ]; then
+            echo "$path"
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+# ---------- Installation ----------
+
+install_efi() {
+    local source="$1"
+    local esp="$2"
+    local target_dir="$esp/$INSTALL_DIR"
+    local target_file="$target_dir/vdboot.efi"
+
+    echo "Installing vdboot to $esp..."
+    echo "  Source: $source"
+    echo "  Target: $target_file"
+
+    # Create target directory
+    if [ ! -d "$target_dir" ]; then
+        run_cmd mkdir -p "$target_dir"
+        log "Created directory: $target_dir"
+    fi
+
+    # Check existing installation
+    if [ -f "$target_file" ] && [ "$FORCE" -eq 0 ]; then
+        local existing_size new_size
+        existing_size=$(stat -c%s "$target_file" 2>/dev/null)
+        new_size=$(stat -c%s "$source" 2>/dev/null)
+
+        if [ "$existing_size" = "$new_size" ]; then
+            if cmp -s "$source" "$target_file"; then
+                echo "  vdboot.efi is already up to date."
+                return 0
+            fi
+        fi
+
+        echo "  Updating existing installation..."
+    fi
+
+    # Copy EFI file
+    run_cmd cp "$source" "$target_file"
+    run_cmd chmod 644 "$target_file"
+
+    echo "  vdboot.efi installed successfully."
+
+    # Create default config if none exists
+    local config_file="$target_dir/vdboot.ini"
+    if [ ! -f "$config_file" ]; then
+        echo "  Creating default configuration..."
+        if [ "$DRY_RUN" -eq 0 ]; then
+            cat > "$config_file" << 'DEFAULTCONFIG'
+#
+# vdboot.ini - Virtual Disk Boot Loader Configuration
+#
+# See docs/usage.md for full configuration reference.
+# Run vdboot-mkconfig to auto-generate entries.
+#
+
+[general]
+timeout = 5
+# default = my-entry
+
+# Example: Linux entry
+# [entry:my-linux]
+# type = linux
+# disk = \images\ubuntu.qcow2
+# kernel = \boot\vmlinuz
+# initrd = \boot\initrd.img
+# cmdline = root=/dev/sda1 ro quiet
+
+# Example: Windows entry
+# [entry:my-windows]
+# type = windows
+# disk = \images\windows.vhd
+
+# Example: FreeBSD entry
+# [entry:my-freebsd]
+# type = freebsd
+# disk = \images\freebsd.vdi
+DEFAULTCONFIG
+        else
+            echo "[DRY-RUN] Would create $config_file"
+        fi
+        echo "  Default config created: $config_file"
+    fi
+
+    # Create images directory
+    local images_dir="$esp/images"
+    if [ ! -d "$images_dir" ]; then
+        run_cmd mkdir -p "$images_dir"
+        log "Created images directory: $images_dir"
+    fi
+}
+
+install_removable() {
+    local source="$1"
+    local esp="$2"
+    local target_dir="$esp/EFI/BOOT"
+    local target_file="$target_dir/BOOTX64.EFI"
+
+    echo "Installing vdboot as removable media bootloader..."
+    echo "  Target: $target_file"
+
+    run_cmd mkdir -p "$target_dir"
+    run_cmd cp "$source" "$target_file"
+    run_cmd chmod 644 "$target_file"
+
+    echo "  Installed as BOOTX64.EFI (removable media)"
+}
+
+# ---------- UEFI Boot Entry ----------
+
+create_boot_entry() {
+    local esp="$1"
+
+    if [ "$CREATE_BOOT_ENTRY" -eq 0 ]; then
+        log "Skipping UEFI boot entry creation (--no-bootnumber)"
+        return 0
+    fi
+
+    if ! command -v efibootmgr &>/dev/null; then
+        warn "efibootmgr not found. Cannot create UEFI boot entry."
+        warn "Install with: sudo apt install efibootmgr"
+        echo "  You can manually add a boot entry from your UEFI firmware settings."
+        return 0
+    fi
+
+    local disk_info
+    disk_info=$(detect_esp_disk "$esp") || true
+
+    if [ -z "$disk_info" ]; then
+        warn "Could not detect ESP disk/partition for boot entry creation."
+        echo "  You can manually create one with:"
+        echo "  sudo efibootmgr --create --disk /dev/sdX --part N \\"
+        echo "      --label \"$BOOTLOADER_ID\" --loader '\\EFI\\$BOOTLOADER_ID\\vdboot.efi'"
+        return 0
+    fi
+
+    local disk="${disk_info%%:*}"
+    local part="${disk_info##*:}"
+
+    echo "  Creating UEFI boot entry..."
+    echo "    Disk: $disk, Partition: $part"
+    echo "    Label: $BOOTLOADER_ID"
+    echo "    Loader: \\EFI\\$BOOTLOADER_ID\\vdboot.efi"
+
+    # Check if entry already exists
+    local existing
+    existing=$(efibootmgr 2>/dev/null | grep -i "$BOOTLOADER_ID" || true)
+    if [ -n "$existing" ]; then
+        echo "  Existing boot entry found: $existing"
+        if [ "$FORCE" -eq 0 ]; then
+            echo "  Use --force to replace it."
+            return 0
+        fi
+
+        # Remove old entry
+        local boot_num
+        boot_num=$(echo "$existing" | head -1 | grep -o 'Boot[0-9]*' | grep -o '[0-9]*')
+        if [ -n "$boot_num" ]; then
+            echo "  Removing old entry Boot$boot_num..."
+            run_cmd efibootmgr -b "$boot_num" -B 2>/dev/null || true
+        fi
+    fi
+
+    run_cmd efibootmgr --create --disk "$disk" --part "$part" \
+        --label "$BOOTLOADER_ID" \
+        --loader "\\EFI\\$BOOTLOADER_ID\\vdboot.efi" \
+        2>/dev/null
+
+    echo "  UEFI boot entry created successfully."
+}
+
+# ---------- Verification ----------
+
+verify_installation() {
+    local esp="$1"
+    local target="$esp/$INSTALL_DIR/vdboot.efi"
+
+    echo ""
+    echo "Installation verification:"
+
+    if [ -f "$target" ]; then
+        local size
+        size=$(stat -c%s "$target" 2>/dev/null)
+        echo "  [OK] vdboot.efi exists ($size bytes)"
+    else
+        echo "  [!!] vdboot.efi NOT found"
+    fi
+
+    local config="$esp/$INSTALL_DIR/vdboot.ini"
+    if [ -f "$config" ]; then
+        echo "  [OK] vdboot.ini exists"
+    else
+        echo "  [!!] vdboot.ini NOT found"
+    fi
+
+    local images="$esp/images"
+    if [ -d "$images" ]; then
+        local count
+        count=$(find "$images" -type f 2>/dev/null | wc -l)
+        echo "  [OK] images/ directory exists ($count files)"
+    else
+        echo "  [--] images/ directory not found"
+    fi
+
+    if [ "$REMOVABLE" -eq 1 ]; then
+        local bootx64="$esp/EFI/BOOT/BOOTX64.EFI"
+        if [ -f "$bootx64" ]; then
+            echo "  [OK] BOOTX64.EFI exists (removable)"
+        else
+            echo "  [!!] BOOTX64.EFI NOT found"
+        fi
+    fi
+}
+
+# ---------- Main ----------
+
+parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --esp)
+                ESP_DIR="$2"
+                shift 2
+                ;;
+            --efi-source)
+                EFI_SOURCE="$2"
+                shift 2
+                ;;
+            --bootloader-id)
+                BOOTLOADER_ID="$2"
+                INSTALL_DIR="EFI/$BOOTLOADER_ID"
+                shift 2
+                ;;
+            --removable)
+                REMOVABLE=1
+                shift
+                ;;
+            --no-bootnumber)
+                CREATE_BOOT_ENTRY=0
+                shift
+                ;;
+            --force)
+                FORCE=1
+                shift
+                ;;
+            --dry-run)
+                DRY_RUN=1
+                shift
+                ;;
+            -v|--verbose)
+                VERBOSE=1
+                shift
+                ;;
+            -h|--help)
+                usage
+                ;;
+            --version)
+                version
+                ;;
+            *)
+                error "Unknown option: $1 (use --help for usage)"
+                ;;
+        esac
+    done
+}
+
+main() {
+    parse_args "$@"
+
+    echo "vdboot-install $VERSION"
+    echo ""
+
+    # Find EFI source
+    local efi_source
+    efi_source=$(find_efi_source) || error "vdboot.efi not found. Build first with 'make' or specify --efi-source"
+    log "Using EFI source: $efi_source"
+
+    # Find ESP
+    if [ -z "$ESP_DIR" ]; then
+        ESP_DIR=$(detect_esp) || error "Cannot detect EFI System Partition. Specify with --esp"
+        echo "Auto-detected ESP: $ESP_DIR"
+    else
+        if [ ! -d "$ESP_DIR" ]; then
+            error "ESP directory not found: $ESP_DIR"
+        fi
+    fi
+
+    # Check permissions
+    if [ ! -w "$ESP_DIR" ] && [ "$DRY_RUN" -eq 0 ]; then
+        error "No write permission to $ESP_DIR. Run with sudo."
+    fi
+
+    # Install
+    install_efi "$efi_source" "$ESP_DIR"
+
+    if [ "$REMOVABLE" -eq 1 ]; then
+        install_removable "$efi_source" "$ESP_DIR"
+    fi
+
+    # Create UEFI boot entry
+    if [ "$REMOVABLE" -eq 0 ]; then
+        create_boot_entry "$ESP_DIR"
+    fi
+
+    # Verify
+    verify_installation "$ESP_DIR"
+
+    echo ""
+    echo "Installation complete."
+    echo ""
+    echo "Next steps:"
+    echo "  1. Place virtual disk images in $ESP_DIR/images/"
+    echo "  2. Edit $ESP_DIR/$INSTALL_DIR/vdboot.ini"
+    echo "     Or run: vdboot-mkconfig -o $ESP_DIR/$INSTALL_DIR/vdboot.ini"
+    echo "  3. Reboot and select 'vdboot' from UEFI boot menu"
+}
+
+main "$@"

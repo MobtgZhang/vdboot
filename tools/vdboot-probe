@@ -1,0 +1,474 @@
+#!/bin/bash
+#
+# vdboot-probe - Probe virtual disk image format and properties
+#
+# Similar to grub-probe, this tool detects the format of a virtual
+# disk image and displays its properties.
+#
+# Usage:
+#   vdboot-probe <image-file>          Probe single image
+#   vdboot-probe --scan <directory>    Scan directory for images
+#   vdboot-probe --json <image-file>   Output in JSON format
+#   vdboot-probe --help
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+set -e
+
+VERSION="0.1.0"
+PROGNAME="$(basename "$0")"
+
+# Defaults
+JSON_OUTPUT=0
+SCAN_MODE=0
+VERBOSE=0
+QUIET=0
+
+# ---------- Helpers ----------
+
+usage() {
+    cat << EOF
+Usage: $PROGNAME [OPTIONS] <image-file|directory>
+
+Probe virtual disk image format and display properties.
+
+Options:
+  -f, --format-only     Print format name only
+  -j, --json            Output in JSON format
+  -s, --scan            Scan directory for all virtual disk images
+  -q, --quiet           Minimal output (format only)
+  -v, --verbose         Detailed output
+  -h, --help            Show this help
+  --version             Show version
+
+Supported formats:
+  QCOW2  - QEMU Copy-On-Write v2/v3
+  VHD    - Microsoft Virtual Hard Disk (Fixed/Dynamic/Differencing)
+  VMDK   - VMware Virtual Machine Disk (Sparse)
+  VDI    - VirtualBox Disk Image
+  RAW    - Raw disk image
+
+Examples:
+  $PROGNAME disk.qcow2
+  $PROGNAME --json disk.vhd
+  $PROGNAME --scan /path/to/images/
+  $PROGNAME -f disk.vmdk
+EOF
+    exit 0
+}
+
+version() {
+    echo "$PROGNAME $VERSION"
+    exit 0
+}
+
+error() {
+    echo "[ERROR] $*" >&2
+    exit 1
+}
+
+# ---------- Format Detection ----------
+
+read_bytes_hex() {
+    local file="$1"
+    local offset="$2"
+    local length="$3"
+    xxd -s "$offset" -l "$length" -p "$file" 2>/dev/null
+}
+
+read_u32_le() {
+    local hex="$1"
+    # Reverse byte order for LE
+    echo "${hex:6:2}${hex:4:2}${hex:2:2}${hex:0:2}"
+}
+
+read_u32_be() {
+    echo "$1"
+}
+
+read_u64_be() {
+    echo "$1"
+}
+
+probe_qcow2() {
+    local file="$1"
+    local magic
+    magic=$(read_bytes_hex "$file" 0 4)
+
+    if [ "$magic" != "514649fb" ]; then
+        return 1
+    fi
+
+    local version_hex
+    version_hex=$(read_bytes_hex "$file" 4 4)
+    local version=$((16#$(read_u32_be "$version_hex")))
+
+    local size_hex
+    size_hex=$(read_bytes_hex "$file" 24 8)
+    local size=$((16#$(read_u64_be "$size_hex")))
+
+    local cluster_bits_hex
+    cluster_bits_hex=$(read_bytes_hex "$file" 20 4)
+    local cluster_bits=$((16#$(read_u32_be "$cluster_bits_hex")))
+    local cluster_size=$((1 << cluster_bits))
+
+    local backing_offset_hex
+    backing_offset_hex=$(read_bytes_hex "$file" 8 8)
+    local backing_offset=$((16#$(read_u64_be "$backing_offset_hex")))
+
+    local has_backing="no"
+    local backing_name=""
+    if [ "$backing_offset" -gt 0 ]; then
+        has_backing="yes"
+        local backing_size_hex
+        backing_size_hex=$(read_bytes_hex "$file" 16 4)
+        local backing_size=$((16#$(read_u32_be "$backing_size_hex")))
+        if [ "$backing_size" -gt 0 ] && [ "$backing_size" -lt 1024 ]; then
+            backing_name=$(xxd -s "$backing_offset" -l "$backing_size" -p "$file" 2>/dev/null | xxd -r -p 2>/dev/null)
+        fi
+    fi
+
+    echo "FORMAT=qcow2"
+    echo "VERSION=$version"
+    echo "VIRTUAL_SIZE=$size"
+    echo "CLUSTER_SIZE=$cluster_size"
+    echo "CLUSTER_BITS=$cluster_bits"
+    echo "HAS_BACKING=$has_backing"
+    [ -n "$backing_name" ] && echo "BACKING_FILE=$backing_name"
+}
+
+probe_vhd() {
+    local file="$1"
+    local fsize
+    fsize=$(stat -c%s "$file" 2>/dev/null) || return 1
+
+    if [ "$fsize" -lt 512 ]; then
+        return 1
+    fi
+
+    # Check footer at end of file
+    local footer_magic
+    footer_magic=$(read_bytes_hex "$file" $((fsize - 512)) 8)
+
+    # Also check beginning (dynamic/differencing VHDs have a copy at offset 0)
+    local header_magic
+    header_magic=$(read_bytes_hex "$file" 0 8)
+
+    local has_footer=0
+    if [ "$footer_magic" = "636f6e6563746978" ]; then
+        has_footer=1
+    elif [ "$header_magic" = "636f6e6563746978" ]; then
+        has_footer=1
+    fi
+
+    if [ "$has_footer" -eq 0 ]; then
+        return 1
+    fi
+
+    local footer_offset=$((fsize - 512))
+
+    local disk_type_hex
+    disk_type_hex=$(read_bytes_hex "$file" $((footer_offset + 60)) 4)
+    local disk_type=$((16#$(read_u32_be "$disk_type_hex")))
+
+    local type_name="unknown"
+    case "$disk_type" in
+        2) type_name="fixed" ;;
+        3) type_name="dynamic" ;;
+        4) type_name="differencing" ;;
+    esac
+
+    local vsize_hex
+    vsize_hex=$(read_bytes_hex "$file" $((footer_offset + 40)) 8)
+    local vsize=$((16#$(read_u64_be "$vsize_hex")))
+
+    echo "FORMAT=vhd"
+    echo "SUBTYPE=$type_name"
+    echo "DISK_TYPE_CODE=$disk_type"
+    echo "VIRTUAL_SIZE=$vsize"
+    echo "FILE_SIZE=$fsize"
+}
+
+probe_vmdk() {
+    local file="$1"
+    local magic
+    magic=$(read_bytes_hex "$file" 0 4)
+
+    # VMDK sparse header: 0x564D444B in LE = "KDMV" in bytes = 4b444d56
+    if [ "$magic" != "4b444d56" ]; then
+        return 1
+    fi
+
+    local version_hex
+    version_hex=$(read_bytes_hex "$file" 4 4)
+    local version_le
+    version_le=$(read_u32_le "$version_hex")
+    local version=$((16#$version_le))
+
+    local capacity_hex
+    capacity_hex=$(read_bytes_hex "$file" 16 8)
+    local capacity_sectors=$((16#$capacity_hex))
+
+    local grain_size_hex
+    grain_size_hex=$(read_bytes_hex "$file" 24 8)
+
+    echo "FORMAT=vmdk"
+    echo "SUBTYPE=sparse"
+    echo "VERSION=$version"
+    echo "CAPACITY_SECTORS=$capacity_sectors"
+    echo "VIRTUAL_SIZE=$(( capacity_sectors * 512 ))"
+}
+
+probe_vdi() {
+    local file="$1"
+    local magic
+    magic=$(read_bytes_hex "$file" 64 4)
+
+    # VDI magic: 0xBEDA107F in LE = 7f10dabe
+    if [ "$magic" != "7f10dabe" ]; then
+        return 1
+    fi
+
+    local version_major_hex
+    version_major_hex=$(read_bytes_hex "$file" 68 2)
+    local version_minor_hex
+    version_minor_hex=$(read_bytes_hex "$file" 70 2)
+
+    local image_type_hex
+    image_type_hex=$(read_bytes_hex "$file" 76 4)
+    local image_type_le
+    image_type_le=$(read_u32_le "$image_type_hex")
+    local image_type=$((16#$image_type_le))
+
+    local type_name="unknown"
+    case "$image_type" in
+        1) type_name="dynamic" ;;
+        2) type_name="fixed" ;;
+    esac
+
+    local disk_size_hex
+    disk_size_hex=$(read_bytes_hex "$file" 368 8)
+
+    echo "FORMAT=vdi"
+    echo "SUBTYPE=$type_name"
+    echo "IMAGE_TYPE_CODE=$image_type"
+}
+
+probe_image() {
+    local file="$1"
+
+    if [ ! -f "$file" ]; then
+        error "File not found: $file"
+    fi
+
+    if [ ! -r "$file" ]; then
+        error "Cannot read file: $file"
+    fi
+
+    local fsize
+    fsize=$(stat -c%s "$file" 2>/dev/null)
+    local fname
+    fname=$(basename "$file")
+
+    local result=""
+
+    # Try each format detector
+    result=$(probe_qcow2 "$file" 2>/dev/null) && { format_found "$file" "$fsize" "$result"; return 0; }
+    result=$(probe_vhd "$file" 2>/dev/null) && { format_found "$file" "$fsize" "$result"; return 0; }
+    result=$(probe_vmdk "$file" 2>/dev/null) && { format_found "$file" "$fsize" "$result"; return 0; }
+    result=$(probe_vdi "$file" 2>/dev/null) && { format_found "$file" "$fsize" "$result"; return 0; }
+
+    # Fallback: raw/unknown
+    format_found "$file" "$fsize" "FORMAT=raw"
+}
+
+format_found() {
+    local file="$1"
+    local fsize="$2"
+    local props="$3"
+
+    if [ "$QUIET" -eq 1 ]; then
+        echo "$props" | grep '^FORMAT=' | cut -d= -f2
+        return
+    fi
+
+    if [ "$JSON_OUTPUT" -eq 1 ]; then
+        output_json "$file" "$fsize" "$props"
+        return
+    fi
+
+    local fname
+    fname=$(basename "$file")
+    local format
+    format=$(echo "$props" | grep '^FORMAT=' | cut -d= -f2)
+    local format_upper
+    format_upper=$(echo "$format" | tr '[:lower:]' '[:upper:]')
+
+    echo "File:     $file"
+    echo "Size:     $(format_size "$fsize")"
+    echo "Format:   $format_upper"
+
+    echo "$props" | while IFS='=' read -r key value; do
+        case "$key" in
+            FORMAT) ;; # Already printed
+            VIRTUAL_SIZE)
+                echo "Capacity: $(format_size "$value")"
+                ;;
+            SUBTYPE)
+                echo "Subtype:  $value"
+                ;;
+            VERSION)
+                echo "Version:  $value"
+                ;;
+            CLUSTER_SIZE)
+                echo "Cluster:  $(format_size "$value")"
+                ;;
+            HAS_BACKING)
+                echo "Backing:  $value"
+                ;;
+            BACKING_FILE)
+                echo "Parent:   $value"
+                ;;
+            *)
+                if [ "$VERBOSE" -eq 1 ]; then
+                    echo "$key: $value"
+                fi
+                ;;
+        esac
+    done
+    echo ""
+}
+
+output_json() {
+    local file="$1"
+    local fsize="$2"
+    local props="$3"
+
+    echo "{"
+    echo "  \"file\": \"$file\","
+    echo "  \"file_size\": $fsize,"
+
+    echo "$props" | while IFS='=' read -r key value; do
+        local lower_key
+        lower_key=$(echo "$key" | tr '[:upper:]' '[:lower:]')
+        if echo "$value" | grep -qE '^[0-9]+$'; then
+            echo "  \"$lower_key\": $value,"
+        else
+            echo "  \"$lower_key\": \"$value\","
+        fi
+    done | sed '$ s/,$//'
+
+    echo "}"
+}
+
+format_size() {
+    local bytes="$1"
+    if [ "$bytes" -ge 1073741824 ]; then
+        echo "$((bytes / 1073741824)) GiB ($bytes bytes)"
+    elif [ "$bytes" -ge 1048576 ]; then
+        echo "$((bytes / 1048576)) MiB ($bytes bytes)"
+    elif [ "$bytes" -ge 1024 ]; then
+        echo "$((bytes / 1024)) KiB ($bytes bytes)"
+    else
+        echo "$bytes bytes"
+    fi
+}
+
+# ---------- Scan Mode ----------
+
+scan_directory() {
+    local dir="$1"
+    local extensions=("qcow2" "vhd" "vhdx" "vmdk" "vdi" "img" "raw")
+    local found=0
+
+    if [ ! -d "$dir" ]; then
+        error "Directory not found: $dir"
+    fi
+
+    echo "Scanning: $dir"
+    echo "$(printf '%.0s─' {1..50})"
+    echo ""
+
+    for ext in "${extensions[@]}"; do
+        while IFS= read -r -d '' filepath; do
+            probe_image "$filepath"
+            ((found++))
+        done < <(find "$dir" -maxdepth 3 -name "*.$ext" -type f -print0 2>/dev/null)
+    done
+
+    if [ "$found" -eq 0 ]; then
+        echo "No virtual disk images found."
+    else
+        echo "$(printf '%.0s─' {1..50})"
+        echo "Found $found virtual disk image(s)"
+    fi
+}
+
+# ---------- Main ----------
+
+parse_args() {
+    local positional=()
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -f|--format-only)
+                QUIET=1
+                shift
+                ;;
+            -j|--json)
+                JSON_OUTPUT=1
+                shift
+                ;;
+            -s|--scan)
+                SCAN_MODE=1
+                shift
+                ;;
+            -q|--quiet)
+                QUIET=1
+                shift
+                ;;
+            -v|--verbose)
+                VERBOSE=1
+                shift
+                ;;
+            -h|--help)
+                usage
+                ;;
+            --version)
+                version
+                ;;
+            -*)
+                error "Unknown option: $1 (use --help for usage)"
+                ;;
+            *)
+                positional+=("$1")
+                shift
+                ;;
+        esac
+    done
+
+    set -- "${positional[@]}"
+    TARGETS=("$@")
+}
+
+main() {
+    local TARGETS=()
+    parse_args "$@"
+
+    if [ ${#TARGETS[@]} -eq 0 ]; then
+        echo "$PROGNAME: missing file argument" >&2
+        echo "Usage: $PROGNAME [OPTIONS] <image-file|directory>" >&2
+        echo "Try '$PROGNAME --help' for more information." >&2
+        exit 1
+    fi
+
+    for target in "${TARGETS[@]}"; do
+        if [ "$SCAN_MODE" -eq 1 ] || [ -d "$target" ]; then
+            scan_directory "$target"
+        else
+            probe_image "$target"
+        fi
+    done
+}
+
+main "$@"
