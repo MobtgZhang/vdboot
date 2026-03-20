@@ -10,6 +10,7 @@
 #include <efi.h>
 #include <efilib.h>
 
+#include "vdboot/arch.h"
 #include "vdboot/types.h"
 #include "vdboot/error.h"
 #include "vdboot/vdisk.h"

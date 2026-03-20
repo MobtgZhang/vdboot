@@ -1,13 +1,96 @@
 # vdboot - Virtual Disk Boot Loader
 # Top-level Makefile
+#
+# Supported architectures: x86_64, aarch64, riscv64, loongarch64, mips64el
 
 ARCH		?= x86_64
 TARGET		= vdboot.efi
 
+# ──────────────────────────────────────────────
+# Architecture-specific configuration
+# ──────────────────────────────────────────────
+
+ifeq ($(ARCH),x86_64)
+    ARCH_CFLAGS    = -mno-red-zone -maccumulate-outgoing-args
+    EFI_BOOT_NAME  = BOOTX64.EFI
+    QEMU_SYSTEM    = qemu-system-x86_64
+    QEMU_MACHINE   =
+    QEMU_CPU       =
+    QEMU_PFLASH    = -drive if=pflash,format=raw,readonly=on,file=$(OVMF_FD) \
+                     -drive if=pflash,format=raw,file=$(OVMF_VARS)
+    QEMU_EXTRA     =
+    CROSS_PREFIX   ?= x86_64-linux-gnu-
+    OVMF_FD        ?= /usr/share/OVMF/OVMF_CODE.fd
+    OVMF_VARS      ?= /usr/share/OVMF/OVMF_VARS.fd
+
+else ifeq ($(ARCH),aarch64)
+    ARCH_CFLAGS    = -mstrict-align
+    EFI_BOOT_NAME  = BOOTAA64.EFI
+    QEMU_SYSTEM    = qemu-system-aarch64
+    QEMU_MACHINE   = -M virt
+    QEMU_CPU       = -cpu cortex-a72
+    QEMU_PFLASH    = -drive if=pflash,format=raw,readonly=on,file=$(OVMF_FD) \
+                     -drive if=pflash,format=raw,file=$(OVMF_VARS)
+    QEMU_EXTRA     =
+    CROSS_PREFIX   ?= aarch64-linux-gnu-
+    OVMF_FD        ?= /usr/share/AAVMF/AAVMF_CODE.fd
+    OVMF_VARS      ?= /usr/share/AAVMF/AAVMF_VARS.fd
+
+else ifeq ($(ARCH),riscv64)
+    ARCH_CFLAGS    = -mno-relax -march=rv64gc -mabi=lp64d
+    EFI_BOOT_NAME  = BOOTRISCV64.EFI
+    QEMU_SYSTEM    = qemu-system-riscv64
+    QEMU_MACHINE   = -M virt
+    QEMU_CPU       =
+    QEMU_PFLASH    = -drive if=pflash,format=raw,readonly=on,file=$(OVMF_FD) \
+                     -drive if=pflash,format=raw,file=$(OVMF_VARS)
+    QEMU_EXTRA     =
+    CROSS_PREFIX   ?= riscv64-linux-gnu-
+    OVMF_FD        ?= /usr/share/qemu/edk2-riscv-code.fd
+    OVMF_VARS      ?= /usr/share/qemu/edk2-riscv-vars.fd
+
+else ifeq ($(ARCH),loongarch64)
+    ARCH_CFLAGS    = -march=loongarch64 -mabi=lp64d
+    EFI_BOOT_NAME  = BOOTLOONGARCH64.EFI
+    QEMU_SYSTEM    = qemu-system-loongarch64
+    QEMU_MACHINE   = -M virt
+    QEMU_CPU       =
+    QEMU_PFLASH    = -drive if=pflash,format=raw,readonly=on,file=$(OVMF_FD)
+    QEMU_EXTRA     =
+    CROSS_PREFIX   ?= loongarch64-linux-gnu-
+    OVMF_FD        ?= /usr/share/qemu/edk2-loongarch64-code.fd
+    OVMF_VARS      ?=
+
+else ifeq ($(ARCH),mips64el)
+    ARCH_CFLAGS    = -march=mips64r2 -mabi=64 -mel
+    EFI_BOOT_NAME  = BOOTMIPS64EL.EFI
+    QEMU_SYSTEM    = qemu-system-mips64el
+    QEMU_MACHINE   = -M malta
+    QEMU_CPU       =
+    QEMU_PFLASH    =
+    QEMU_EXTRA     = -kernel $(OVMF_FD)
+    CROSS_PREFIX   ?= mips64el-linux-gnu-
+    OVMF_FD        ?= /usr/share/qemu/edk2-mips64el-code.fd
+    OVMF_VARS      ?=
+
+else
+    $(error Unsupported ARCH=$(ARCH). Supported: x86_64 aarch64 riscv64 loongarch64 mips64el)
+endif
+
+# ──────────────────────────────────────────────
 # Toolchain
-CC		= gcc
-LD		= ld
-OBJCOPY		= objcopy
+# ──────────────────────────────────────────────
+
+# When cross-compiling, set CROSS_COMPILE=1 to use prefixed tools
+ifdef CROSS_COMPILE
+    CC		= $(CROSS_PREFIX)gcc
+    LD		= $(CROSS_PREFIX)ld
+    OBJCOPY		= $(CROSS_PREFIX)objcopy
+else
+    CC		?= gcc
+    LD		?= ld
+    OBJCOPY		?= objcopy
+endif
 
 # gnu-efi paths (adjust for your system)
 GNUEFI_INC	?= /usr/include/efi
@@ -15,12 +98,16 @@ GNUEFI_LIB	?= /usr/lib
 GNUEFI_CRT	?= $(GNUEFI_LIB)/crt0-efi-$(ARCH).o
 GNUEFI_LDS	?= $(GNUEFI_LIB)/elf_$(ARCH)_efi.lds
 
-# Flags
+# ──────────────────────────────────────────────
+# Compiler / Linker flags
+# ──────────────────────────────────────────────
+
 CFLAGS		= -Wall -Wextra -Werror -std=gnu11 \
 		  -ffreestanding -fno-stack-protector \
 		  -fno-strict-aliasing -fshort-wchar \
-		  -mno-red-zone -maccumulate-outgoing-args \
+		  $(ARCH_CFLAGS) \
 		  -DEFI_FUNCTION_WRAPPER \
+		  -DVD_ARCH_$(shell echo $(ARCH) | tr 'a-z' 'A-Z') \
 		  -I$(GNUEFI_INC) -I$(GNUEFI_INC)/$(ARCH) \
 		  -Isrc/include
 
@@ -34,7 +121,10 @@ else
 CFLAGS		+= -O2
 endif
 
+# ──────────────────────────────────────────────
 # Source files
+# ──────────────────────────────────────────────
+
 BOOT_SRC	= src/boot/main.c src/boot/menu.c
 VDISK_SRC	= src/vdisk/vdisk.c src/vdisk/vhd.c src/vdisk/vmdk.c \
 		  src/vdisk/vdi.c src/vdisk/qcow2.c
@@ -56,7 +146,10 @@ PREFIX		?= /usr/local
 BINDIR		?= $(PREFIX)/bin
 LIBDIR		?= $(PREFIX)/lib/vdboot
 
+# ──────────────────────────────────────────────
 # Targets
+# ──────────────────────────────────────────────
+
 .PHONY: all clean run dirs test test-unit test-qemu install install-tools uninstall help
 
 all: dirs $(BUILDDIR)/$(TARGET)
@@ -87,31 +180,36 @@ test-unit:
 
 # QEMU integration tests
 test-qemu: all
-	@echo "==> Running QEMU integration tests..."
-	./scripts/tests.sh qemu
+	@echo "==> Running QEMU integration tests (ARCH=$(ARCH))..."
+	ARCH=$(ARCH) ./scripts/tests.sh qemu
 
 # Run all tests
 test: test-unit
 	@echo ""
 	@echo "==> All tests completed."
 
+# ──────────────────────────────────────────────
 # QEMU testing
-OVMF_FD	?= /usr/share/OVMF/OVMF_CODE.fd
-OVMF_VARS	?= /usr/share/OVMF/OVMF_VARS.fd
+# ──────────────────────────────────────────────
+
 TEST_IMG	?= test/disk.img
 
 run: all
 	@mkdir -p test/esp/EFI/BOOT
-	@cp $(BUILDDIR)/$(TARGET) test/esp/EFI/BOOT/BOOTX64.EFI
-	qemu-system-x86_64 \
-		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_FD) \
-		-drive if=pflash,format=raw,file=$(OVMF_VARS) \
+	@cp $(BUILDDIR)/$(TARGET) test/esp/EFI/BOOT/$(EFI_BOOT_NAME)
+	$(QEMU_SYSTEM) \
+		$(QEMU_MACHINE) $(QEMU_CPU) \
+		$(QEMU_PFLASH) \
 		-drive format=raw,file=fat:rw:test/esp \
 		-net none \
 		-serial stdio \
-		-m 512M
+		-m 512M \
+		$(QEMU_EXTRA)
 
-# Install tools to system
+# ──────────────────────────────────────────────
+# Install / Uninstall
+# ──────────────────────────────────────────────
+
 install-tools:
 	@echo "==> Installing vdboot tools to $(BINDIR)..."
 	install -d $(DESTDIR)$(BINDIR)
@@ -120,7 +218,6 @@ install-tools:
 	install -m 755 tools/vdboot-probe $(DESTDIR)$(BINDIR)/
 	@echo "==> Tools installed."
 
-# Install EFI binary + tools
 install: all install-tools
 	@echo "==> Installing vdboot.efi to $(LIBDIR)..."
 	install -d $(DESTDIR)$(LIBDIR)
@@ -128,7 +225,6 @@ install: all install-tools
 	@echo "==> Installation complete."
 	@echo "    Run 'sudo vdboot-install' to deploy to your ESP."
 
-# Uninstall
 uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/vdboot-mkconfig
 	rm -f $(DESTDIR)$(BINDIR)/vdboot-install
@@ -136,9 +232,19 @@ uninstall:
 	rm -rf $(DESTDIR)$(LIBDIR)
 	@echo "==> vdboot uninstalled."
 
+# ──────────────────────────────────────────────
 # Help
+# ──────────────────────────────────────────────
+
 help:
 	@echo "vdboot - Virtual Disk Boot Loader"
+	@echo ""
+	@echo "Supported architectures:"
+	@echo "  x86_64        Intel/AMD 64-bit (default)"
+	@echo "  aarch64       ARM 64-bit (ARMv8-A)"
+	@echo "  riscv64       RISC-V 64-bit (RV64GC)"
+	@echo "  loongarch64   LoongArch 64-bit"
+	@echo "  mips64el      MIPS 64-bit little-endian (experimental)"
 	@echo ""
 	@echo "Build targets:"
 	@echo "  all            Build vdboot.efi (default)"
@@ -156,6 +262,14 @@ help:
 	@echo "  uninstall      Remove installed files"
 	@echo ""
 	@echo "Variables:"
-	@echo "  DEBUG=1        Build with debug symbols"
-	@echo "  PREFIX=...     Install prefix (default: /usr/local)"
-	@echo "  ARCH=...       Target arch (default: x86_64)"
+	@echo "  ARCH=...          Target architecture (default: x86_64)"
+	@echo "  CROSS_COMPILE=1   Use cross-compilation toolchain"
+	@echo "  DEBUG=1           Build with debug symbols"
+	@echo "  PREFIX=...        Install prefix (default: /usr/local)"
+	@echo ""
+	@echo "Examples:"
+	@echo "  make                                  Build for x86_64"
+	@echo "  make ARCH=aarch64 CROSS_COMPILE=1     Cross-build for AArch64"
+	@echo "  make ARCH=riscv64 CROSS_COMPILE=1     Cross-build for RISC-V 64"
+	@echo "  make ARCH=loongarch64 CROSS_COMPILE=1 Cross-build for LoongArch64"
+	@echo "  make ARCH=aarch64 run                 Build and test AArch64 in QEMU"
