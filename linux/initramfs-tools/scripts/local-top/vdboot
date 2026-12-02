@@ -1,0 +1,65 @@
+#!/bin/sh
+set -efu
+
+if [ "${1:-}" = prereqs ]; then
+    exit 0
+fi
+
+host_uuid=
+image_path=
+image_mode=rw
+for option in $(cat /proc/cmdline); do
+    case "$option" in
+        rd.vdboot.host=*) host_uuid=${option#*=} ;;
+        rd.vdboot.image=*) image_path=${option#*=} ;;
+        rd.vdboot.mode=*) image_mode=${option#*=} ;;
+    esac
+done
+
+if [ -z "$host_uuid$image_path" ]; then
+    exit 0
+fi
+
+fail() {
+    echo "vdboot: $*" >&2
+    exit 1
+}
+
+case "$host_uuid" in
+    ''|*[!0-9A-Fa-f-]*) fail 'invalid host filesystem UUID' ;;
+esac
+case "$image_path" in
+    /*.[rR][aA][wW]|/*.[iI][mM][gG]) ;;
+    *) fail 'invalid raw disk path' ;;
+esac
+case "$image_path" in
+    *[!a-zA-Z0-9._/+@=-]*|*/../*|*/./*|*//*) fail 'invalid raw disk path' ;;
+esac
+case "$image_mode" in
+    ro) set -- --read-only ;;
+    rw) set -- ;;
+    *) fail 'invalid image mode' ;;
+esac
+
+remaining=30
+while ! host_device=$(/sbin/blkid -U "$host_uuid"); do
+    [ "$remaining" -gt 0 ] || fail "host filesystem $host_uuid was not found"
+    sleep 1
+    remaining=$((remaining - 1))
+done
+
+[ -e /sys/class/misc/loop-control ] || modprobe loop || fail 'could not load the loop driver'
+modprobe ext4 || true
+modprobe vfat || true
+mount_dir=/vdboot-host
+mkdir -p "$mount_dir"
+mount -o "$image_mode" "$host_device" "$mount_dir" || fail "could not mount $host_device"
+if [ ! -f "$mount_dir$image_path" ] || ! loop_device=$(/sbin/losetup --find --show --partscan "$@" "$mount_dir$image_path"); then
+    umount "$mount_dir"
+    fail "could not attach $image_path"
+fi
+if ! umount -l "$mount_dir"; then
+    /sbin/losetup -d "$loop_device"
+    fail "could not detach the temporary host mount $mount_dir"
+fi
+echo "vdboot: attached $image_path as $loop_device"

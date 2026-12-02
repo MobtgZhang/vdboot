@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+if [ "${1:-}" = prereqs ]; then
+    exit 0
+fi
+
+. /usr/share/initramfs-tools/hook-functions
+
+manual_add_modules loop
+manual_add_modules ext4
+manual_add_modules vfat
+copy_exec "$(command -v blkid)" /sbin/blkid
+copy_exec "$(command -v losetup)" /sbin/losetup
