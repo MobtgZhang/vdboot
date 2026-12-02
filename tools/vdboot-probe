@@ -44,6 +44,7 @@ Options:
 Supported formats:
   QCOW2  - QEMU Copy-On-Write v2/v3
   VHD    - Microsoft Virtual Hard Disk (Fixed/Dynamic/Differencing)
+  VHDX   - Microsoft Virtual Hard Disk v2
   VMDK   - VMware Virtual Machine Disk (Sparse)
   VDI    - VirtualBox Disk Image
   RAW    - Raw disk image
@@ -134,7 +135,9 @@ probe_qcow2() {
     echo "CLUSTER_SIZE=$cluster_size"
     echo "CLUSTER_BITS=$cluster_bits"
     echo "HAS_BACKING=$has_backing"
-    [ -n "$backing_name" ] && echo "BACKING_FILE=$backing_name"
+    if [ -n "$backing_name" ]; then
+        echo "BACKING_FILE=$backing_name"
+    fi
 }
 
 probe_vhd() {
@@ -154,18 +157,14 @@ probe_vhd() {
     local header_magic
     header_magic=$(read_bytes_hex "$file" 0 8)
 
-    local has_footer=0
+    local footer_offset
     if [ "$footer_magic" = "636f6e6563746978" ]; then
-        has_footer=1
+        footer_offset=$((fsize - 512))
     elif [ "$header_magic" = "636f6e6563746978" ]; then
-        has_footer=1
-    fi
-
-    if [ "$has_footer" -eq 0 ]; then
+        footer_offset=0
+    else
         return 1
     fi
-
-    local footer_offset=$((fsize - 512))
 
     local disk_type_hex
     disk_type_hex=$(read_bytes_hex "$file" $((footer_offset + 60)) 4)
@@ -189,6 +188,13 @@ probe_vhd() {
     echo "FILE_SIZE=$fsize"
 }
 
+probe_vhdx() {
+    local magic
+    magic=$(read_bytes_hex "$1" 0 8)
+    [ "$magic" = "7668647866696c65" ] || return 1
+    echo "FORMAT=vhdx"
+}
+
 probe_vmdk() {
     local file="$1"
     local magic
@@ -207,10 +213,9 @@ probe_vmdk() {
 
     local capacity_hex
     capacity_hex=$(read_bytes_hex "$file" 16 8)
-    local capacity_sectors=$((16#$capacity_hex))
-
-    local grain_size_hex
-    grain_size_hex=$(read_bytes_hex "$file" 24 8)
+    local capacity_le
+    capacity_le=$(read_u32_le "${capacity_hex:8:8}")$(read_u32_le "${capacity_hex:0:8}")
+    local capacity_sectors=$((16#$capacity_le))
 
     echo "FORMAT=vmdk"
     echo "SUBTYPE=sparse"
@@ -274,6 +279,7 @@ probe_image() {
 
     # Try each format detector
     result=$(probe_qcow2 "$file" 2>/dev/null) && { format_found "$file" "$fsize" "$result"; return 0; }
+    result=$(probe_vhdx "$file" 2>/dev/null) && { format_found "$file" "$fsize" "$result"; return 0; }
     result=$(probe_vhd "$file" 2>/dev/null) && { format_found "$file" "$fsize" "$result"; return 0; }
     result=$(probe_vmdk "$file" 2>/dev/null) && { format_found "$file" "$fsize" "$result"; return 0; }
     result=$(probe_vdi "$file" 2>/dev/null) && { format_found "$file" "$fsize" "$result"; return 0; }
@@ -392,7 +398,7 @@ scan_directory() {
     for ext in "${extensions[@]}"; do
         while IFS= read -r -d '' filepath; do
             probe_image "$filepath"
-            ((found++))
+            ((++found))
         done < <(find "$dir" -maxdepth 3 -name "*.$ext" -type f -print0 2>/dev/null)
     done
 

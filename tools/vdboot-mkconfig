@@ -1,421 +1,168 @@
-#!/bin/bash
-#
-# vdboot-mkconfig - Generate vdboot configuration file
-#
-# Similar to grub-mkconfig, this tool scans for virtual disk images
-# and generates a vdboot.ini configuration file.
-#
-# Usage:
-#   vdboot-mkconfig                        Generate to stdout
-#   vdboot-mkconfig -o /boot/efi/EFI/vdboot/vdboot.ini
-#   vdboot-mkconfig --scan-dir /path/to/images
-#   vdboot-mkconfig --help
-#
-# SPDX-License-Identifier: GPL-3.0-or-later
-
-set -e
-
-VERSION="0.1.0"
-PROGNAME="$(basename "$0")"
-
-# Defaults
-OUTPUT=""
-SCAN_DIRS=()
-TIMEOUT=5
-DEFAULT_ENTRY=""
-ESP_ROOT=""
-VERBOSE=0
-
-# Virtual disk file extensions to scan
-VDISK_EXTENSIONS=("qcow2" "vhd" "vhdx" "vmdk" "vdi" "img" "raw")
-
-# ---------- Helpers ----------
-
-usage() {
-    cat << EOF
-Usage: $PROGNAME [OPTIONS]
-
-Generate vdboot.ini configuration file by scanning for virtual disk images.
-
-Options:
-  -o, --output FILE     Write config to FILE (default: stdout)
-  -s, --scan-dir DIR    Directory to scan for virtual disks (can specify multiple)
-  -e, --esp-root DIR    ESP mount point (default: auto-detect)
-  -t, --timeout SEC     Menu timeout in seconds (default: $TIMEOUT)
-  -d, --default NAME    Default boot entry name
-  -v, --verbose         Verbose output
-  -h, --help            Show this help
-  --version             Show version
-
-Examples:
-  $PROGNAME -o /boot/efi/EFI/vdboot/vdboot.ini
-  $PROGNAME --scan-dir /boot/efi/images --timeout 10
-  $PROGNAME -s /mnt/esp/images -s /mnt/esp/vms -o config.ini
-
-Supported virtual disk formats:
-  QCOW2 (.qcow2), VHD (.vhd), VMDK (.vmdk), VDI (.vdi), RAW (.img, .raw)
-EOF
-    exit 0
-}
-
-version() {
-    echo "$PROGNAME $VERSION"
-    exit 0
-}
-
-log() {
-    if [ "$VERBOSE" -eq 1 ]; then
-        echo "[INFO] $*" >&2
-    fi
-}
-
-warn() {
-    echo "[WARN] $*" >&2
-}
-
-error() {
-    echo "[ERROR] $*" >&2
-    exit 1
-}
-
-# ---------- ESP Detection ----------
-
-detect_esp() {
-    local candidates=(
-        "/boot/efi"
-        "/boot"
-        "/efi"
-    )
-
-    for path in "${candidates[@]}"; do
-        if [ -d "$path/EFI" ]; then
-            echo "$path"
-            return 0
-        fi
-    done
-
-    if command -v findmnt &>/dev/null; then
-        local esp_mount
-        esp_mount=$(findmnt -n -o TARGET -t vfat 2>/dev/null | head -1)
-        if [ -n "$esp_mount" ] && [ -d "$esp_mount/EFI" ]; then
-            echo "$esp_mount"
-            return 0
-        fi
-    fi
-
-    return 1
-}
-
-# ---------- Disk Format Detection ----------
-
-detect_disk_format() {
-    local file="$1"
-    local ext="${file##*.}"
-
-    case "$ext" in
-        qcow2)
-            local magic
-            magic=$(xxd -l 4 -p "$file" 2>/dev/null)
-            if [ "$magic" = "514649fb" ]; then
-                echo "qcow2"
-                return 0
-            fi
-            ;;
-        vhd|vhdx)
-            echo "vhd"
-            return 0
-            ;;
-        vmdk)
-            echo "vmdk"
-            return 0
-            ;;
-        vdi)
-            echo "vdi"
-            return 0
-            ;;
-        img|raw)
-            echo "raw"
-            return 0
-            ;;
-    esac
-
-    # Try magic number detection
-    if [ -f "$file" ] && [ -r "$file" ]; then
-        local magic
-        magic=$(xxd -l 4 -p "$file" 2>/dev/null)
-        case "$magic" in
-            514649fb) echo "qcow2"; return 0 ;;
-            4b444d56) echo "vmdk"; return 0 ;;
-        esac
-
-        # VDI magic at offset 0x40
-        magic=$(xxd -s 64 -l 4 -p "$file" 2>/dev/null)
-        if [ "$magic" = "7f10dabe" ]; then
-            echo "vdi"
-            return 0
-        fi
-
-        # VHD footer at end
-        local fsize
-        fsize=$(stat -c%s "$file" 2>/dev/null)
-        if [ -n "$fsize" ] && [ "$fsize" -ge 512 ]; then
-            local footer_magic
-            footer_magic=$(xxd -s $((fsize - 512)) -l 8 -p "$file" 2>/dev/null)
-            if echo "$footer_magic" | grep -qi "636f6e6563746978"; then
-                echo "vhd"
-                return 0
-            fi
-        fi
-    fi
-
-    echo "unknown"
-    return 1
-}
-
-# ---------- OS Type Guessing ----------
-
-guess_os_type() {
-    local filename="$1"
-    local lower
-    lower=$(echo "$filename" | tr '[:upper:]' '[:lower:]')
-
-    case "$lower" in
-        *windows*|*win10*|*win11*|*win7*|*winxp*|*winpe*)
-            echo "windows"
-            ;;
-        *freebsd*|*bsd*)
-            echo "freebsd"
-            ;;
-        *)
-            echo "linux"
-            ;;
-    esac
-}
-
-# ---------- Entry Name Generation ----------
-
-generate_entry_name() {
-    local filepath="$1"
-    local basename
-    basename=$(basename "$filepath")
-    local name="${basename%.*}"
-
-    # Sanitize: replace non-alphanumeric with dash
-    name=$(echo "$name" | tr -c '[:alnum:]-' '-' | tr '[:upper:]' '[:lower:]')
-    # Remove leading/trailing dashes
-    name=$(echo "$name" | sed 's/^-*//;s/-*$//')
-
-    echo "$name"
-}
-
-# ---------- Path Conversion ----------
-
-path_to_efi() {
-    local filepath="$1"
-    local esp="$2"
-
-    # Convert to relative path from ESP root
-    local rel_path="${filepath#$esp}"
-    # Convert forward slashes to backslashes for EFI
-    rel_path=$(echo "$rel_path" | sed 's|/|\\|g')
-    echo "$rel_path"
-}
-
-# ---------- Scan & Generate ----------
-
-scan_and_generate() {
-    local entries=()
-    local names_seen=()
-    local first_entry=""
-
-    log "Scanning directories for virtual disk images..."
-
-    for dir in "${SCAN_DIRS[@]}"; do
-        if [ ! -d "$dir" ]; then
-            warn "Directory not found: $dir"
-            continue
-        fi
-
-        log "Scanning: $dir"
-
-        for ext in "${VDISK_EXTENSIONS[@]}"; do
-            while IFS= read -r -d '' filepath; do
-                local format
-                format=$(detect_disk_format "$filepath")
-                if [ "$format" = "unknown" ]; then
-                    log "Skipping unknown format: $filepath"
-                    continue
-                fi
-
-                local name
-                name=$(generate_entry_name "$filepath")
-
-                # Ensure unique names
-                local unique_name="$name"
-                local suffix=1
-                while printf '%s\n' "${names_seen[@]}" | grep -qx "$unique_name" 2>/dev/null; do
-                    unique_name="${name}-${suffix}"
-                    ((suffix++))
-                done
-                names_seen+=("$unique_name")
-
-                local os_type
-                os_type=$(guess_os_type "$filepath")
-
-                local efi_path
-                if [ -n "$ESP_ROOT" ]; then
-                    efi_path=$(path_to_efi "$filepath" "$ESP_ROOT")
-                else
-                    efi_path=$(path_to_efi "$filepath" "")
-                fi
-
-                entries+=("$unique_name|$os_type|$efi_path|$format")
-
-                if [ -z "$first_entry" ]; then
-                    first_entry="$unique_name"
-                fi
-
-                log "Found: $unique_name ($os_type, $format) -> $efi_path"
-
-            done < <(find "$dir" -maxdepth 3 -name "*.$ext" -type f -print0 2>/dev/null)
-        done
-    done
-
-    if [ ${#entries[@]} -eq 0 ]; then
-        warn "No virtual disk images found in scan directories"
-    fi
-
-    # Determine default entry
-    local default="${DEFAULT_ENTRY:-$first_entry}"
-
-    # Generate config
-    generate_config "$default" "${entries[@]}"
-}
-
-generate_config() {
-    local default_entry="$1"
-    shift
-    local entries=("$@")
-
-    cat << HEADER
-#
-# vdboot.ini - Auto-generated by $PROGNAME $VERSION
-# Generated: $(date -Iseconds)
-#
-# Edit this file to customize boot entries.
-# See docs/usage.md for configuration reference.
-#
-
-[general]
-timeout = $TIMEOUT
-HEADER
-
-    if [ -n "$default_entry" ]; then
-        echo "default = $default_entry"
-    fi
-
-    echo ""
-
-    for entry_data in "${entries[@]}"; do
-        IFS='|' read -r name os_type disk_path format <<< "$entry_data"
-
-        echo "[entry:$name]"
-        echo "type = $os_type"
-        echo "disk = $disk_path"
-
-        case "$os_type" in
-            linux)
-                echo "# kernel = \\boot\\vmlinuz"
-                echo "# initrd = \\boot\\initrd.img"
-                echo "# cmdline = root=/dev/sda1 ro quiet"
-                ;;
-            windows)
-                echo "# loader = \\EFI\\Microsoft\\Boot\\bootmgfw.efi"
-                ;;
-            freebsd)
-                echo "# loader = \\boot\\loader.efi"
-                ;;
-        esac
-
-        echo ""
-    done
-}
-
-# ---------- Main ----------
-
-parse_args() {
-    while [ $# -gt 0 ]; do
-        case "$1" in
-            -o|--output)
-                OUTPUT="$2"
-                shift 2
-                ;;
-            -s|--scan-dir)
-                SCAN_DIRS+=("$2")
-                shift 2
-                ;;
-            -e|--esp-root)
-                ESP_ROOT="$2"
-                shift 2
-                ;;
-            -t|--timeout)
-                TIMEOUT="$2"
-                shift 2
-                ;;
-            -d|--default)
-                DEFAULT_ENTRY="$2"
-                shift 2
-                ;;
-            -v|--verbose)
-                VERBOSE=1
-                shift
-                ;;
-            -h|--help)
-                usage
-                ;;
-            --version)
-                version
-                ;;
-            *)
-                error "Unknown option: $1 (use --help for usage)"
-                ;;
-        esac
-    done
-}
-
-main() {
-    parse_args "$@"
-
-    # Auto-detect ESP
-    if [ -z "$ESP_ROOT" ]; then
-        ESP_ROOT=$(detect_esp 2>/dev/null) || true
-        if [ -n "$ESP_ROOT" ]; then
-            log "Auto-detected ESP: $ESP_ROOT"
-        fi
-    fi
-
-    # Default scan directories
-    if [ ${#SCAN_DIRS[@]} -eq 0 ]; then
-        if [ -n "$ESP_ROOT" ]; then
-            SCAN_DIRS+=("$ESP_ROOT/images")
-            SCAN_DIRS+=("$ESP_ROOT/EFI/vdboot")
-            SCAN_DIRS+=("$ESP_ROOT")
-        else
-            SCAN_DIRS+=(".")
-        fi
-    fi
-
-    if [ -n "$OUTPUT" ]; then
-        local output_dir
-        output_dir=$(dirname "$OUTPUT")
-        if [ ! -d "$output_dir" ]; then
-            mkdir -p "$output_dir"
-        fi
-        scan_and_generate > "$OUTPUT"
-        echo "Configuration written to: $OUTPUT" >&2
-    else
-        scan_and_generate
-    fi
-}
-
-main "$@"
+#!/usr/bin/env python3
+import argparse
+import configparser
+import os
+from pathlib import Path
+import re
+import shlex
+import sys
+import tempfile
+
+
+def checked(value, label, pattern):
+    if not re.fullmatch(pattern, value):
+        raise ValueError(f"invalid or missing {label}: {value!r}")
+    return value
+
+
+def disk_path(value, label, linux=False):
+    value = value.replace("\\", "/")
+    if (not value.startswith("/") or value == "/" or
+            any(part in {"", ".", ".."} for part in value[1:].split("/")) or
+            any(ord(char) < 32 or ord(char) == 127 for char in value) or
+            (linux and not re.fullmatch(r"/[A-Za-z0-9._/+@=-]+", value))):
+        raise ValueError(f"invalid or missing {label}: {value!r}")
+    return value
+
+
+def volume_uuid(section, key):
+    return checked(section.get(key, ""), key, r"[A-Fa-f0-9][A-Fa-f0-9-]*")
+
+
+def grub_quote(value):
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+def find_volume(uuid, variable):
+    return f"search --no-floppy --fs-uuid --set={variable} {grub_quote(uuid)}"
+
+
+def linux_commands(section):
+    image = disk_path(section.get("disk", ""), "disk", linux=True)
+    if Path(image).suffix.lower() not in {".raw", ".img"}:
+        raise ValueError("Linux disk must be raw (.raw/.img); use vdboot-prepare to convert it")
+    host_uuid = volume_uuid(section, "volume_uuid")
+    partition = section.get("partition", "")
+    if partition:
+        checked(partition, "partition", r"(?:gpt|msdos)[1-9][0-9]*")
+    device = f"(vdboot_image,{partition})" if partition else "(vdboot_image)"
+    kernel = device + disk_path(section.get("kernel", ""), "kernel")
+    initrd = device + disk_path(section.get("initrd", ""), "initrd")
+    options = shlex.split(section.get("cmdline", ""))
+    roots = [option for option in options if option.startswith("root=")]
+    if len(roots) != 1 or not re.fullmatch(r"root=UUID=[A-Fa-f0-9-]+", roots[0]):
+        raise ValueError("Linux cmdline must contain exactly one root=UUID=<filesystem UUID>")
+    if roots[0].removeprefix("root=UUID=").lower() == host_uuid.lower():
+        raise ValueError("Linux root filesystem UUID must differ from volume_uuid")
+    if (any(not re.fullmatch(r"[^\s\x00-\x1f\x7f]+", arg) for arg in options) or
+            any(arg.startswith("rd.vdboot.") or arg == "--" for arg in options)):
+        raise ValueError("cmdline arguments must be single words without rd.vdboot.* overrides or '--'")
+    mode = section.get("image_mode", "rw")
+    checked(mode, "image_mode", r"r[ow]")
+    if mode == "ro" and ("rw" in options or "ro" not in options):
+        raise ValueError("image_mode=ro requires ro in cmdline without rw")
+    options += [f"rd.vdboot.host={host_uuid}", f"rd.vdboot.image={image}", f"rd.vdboot.mode={mode}"]
+    image_path = '"($vdboot_host)"' + grub_quote(image)
+    setup = [find_volume(host_uuid, "vdboot_host"), f"[ -f {image_path} ]",
+             f"loopback vdboot_image {image_path}",
+             f"[ -f {grub_quote(kernel)} ]", f"[ -f {grub_quote(initrd)} ]",
+             f"linux {grub_quote(kernel)} " + " ".join(map(grub_quote, options))]
+    return setup, f"initrd {grub_quote(initrd)}", True
+
+
+def efi_commands(section, kind):
+    efi_uuid = volume_uuid(section, "efi_uuid")
+    default = "/EFI/Microsoft/Boot/bootmgfw.efi" if kind == "windows" else "/efi/freebsd/loader.efi"
+    loader = disk_path(section.get("loader", default), "loader")
+    setup = []
+    image = section.get("disk", "")
+    if kind == "windows" and image:
+        image = disk_path(image, "disk")
+        if Path(image).suffix.lower() not in {".vhd", ".vhdx"}:
+            raise ValueError("Windows native boot requires a VHD/VHDX configured in BCD")
+        host_uuid = volume_uuid(section, "volume_uuid")
+        setup.extend([find_volume(host_uuid, "vdboot_host"),
+                      '[ -f "($vdboot_host)"' + grub_quote(image) + ' ]'])
+    if kind == "freebsd" and image:
+        raise ValueError("FreeBSD requires an OS-visible disk; set efi_uuid to its ESP and omit disk")
+    setup.extend([find_volume(efi_uuid, "vdboot_target"), 'set root="$vdboot_target"'])
+    loader_path = grub_quote(loader)
+    setup.append(f"[ -f {loader_path} ]")
+    return setup, f"chainloader {loader_path}", False
+
+
+def render(config):
+    general = config["general"] if config.has_section("general") else config["DEFAULT"]
+    if config.defaults():
+        raise ValueError("[DEFAULT] inheritance is unsupported")
+    timeout = checked(general.get("timeout", "5"), "timeout", r"-1|[0-9]{1,4}")
+    sections = [name for name in config.sections() if name != "general"]
+    if not sections:
+        raise ValueError("no [entry:<name>] sections")
+    names = [checked(name.removeprefix("entry:") if name.startswith("entry:") else "",
+                     "entry name", r"[A-Za-z0-9][A-Za-z0-9._-]*") for name in sections]
+    default = general.get("default", names[0])
+    if default not in names:
+        raise ValueError(f"default entry {default!r} does not exist")
+    lines = [f"set timeout={timeout}", f"set default={grub_quote(default)}"]
+    if general.getboolean("serial", fallback=False):
+        lines.extend(["serial --unit=0 --speed=115200", "terminal_input console serial",
+                      "terminal_output console serial"])
+    for section_name, name in zip(sections, names):
+        section = config[section_name]
+        label = section.get("title", name)
+        if not label or any(ord(char) < 32 or ord(char) == 127 for char in label):
+            raise ValueError(f"invalid title in {section_name}")
+        kind = section.get("type", "").lower()
+        try:
+            if kind == "linux":
+                setup, load, is_loop = linux_commands(section)
+            elif kind in {"windows", "freebsd"}:
+                setup, load, is_loop = efi_commands(section, kind)
+            else:
+                raise ValueError(f"unknown boot type {kind!r}")
+        except ValueError as exc:
+            raise ValueError(f"[{section_name}] {exc}") from exc
+        lines.extend(["", f"menuentry {grub_quote(label)} --id {grub_quote(name)} {{"])
+        if not is_loop:
+            lines.append('    set vdboot_previous_root="$root"')
+        commands = setup + [load]
+        for depth, command in enumerate(commands, start=1):
+            lines.append(f"{'    ' * depth}if {command}; then")
+        lines.append("    " * (len(commands) + 1) + "boot")
+        for depth in range(len(commands), 0, -1):
+            lines.append("    " * depth + "fi")
+        lines.append(f"    echo {grub_quote('vdboot: failed to boot ' + name)}")
+        if is_loop:
+            lines.append("    loopback -d vdboot_image")
+        else:
+            lines.append('    set root="$vdboot_previous_root"')
+        lines.extend(["    sleep --interruptible 3", "    false", "}"])
+    return "\n".join(lines) + "\n"
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Generate GRUB configuration from vdboot.ini")
+    parser.add_argument("config", type=Path, nargs="?", default=Path("vdboot.ini"))
+    parser.add_argument("-o", "--output", type=Path)
+    args = parser.parse_args()
+    config = configparser.ConfigParser(interpolation=None)
+    try:
+        with args.config.open(encoding="utf-8-sig") as source:
+            config.read_file(source)
+        rendered = render(config)
+        if args.output is None:
+            sys.stdout.write(rendered)
+        else:
+            if args.output.resolve() == args.config.resolve():
+                raise ValueError("output must differ from the INI input")
+            with tempfile.TemporaryDirectory(dir=args.output.parent) as directory:
+                temporary = Path(directory) / "grub.cfg"
+                temporary.write_text(rendered, encoding="utf-8")
+                os.replace(temporary, args.output)
+    except (OSError, ValueError, configparser.Error) as exc:
+        parser.exit(1, f"{parser.prog}: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()
