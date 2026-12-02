@@ -7,9 +7,6 @@
 #include "vdboot.h"
 
 EFI_HANDLE          gImageHandle;
-EFI_SYSTEM_TABLE    *gST;
-EFI_BOOT_SERVICES   *gBS;
-EFI_RUNTIME_SERVICES *gRT;
 
 static VDConfig     gConfig;
 
@@ -43,10 +40,6 @@ static EFI_FILE_PROTOCOL *open_root_volume(void)
 VD_STATUS vdboot_init(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
 {
     gImageHandle = image_handle;
-    gST = systab;
-    gBS = systab->BootServices;
-    gRT = systab->RuntimeServices;
-
     InitializeLib(image_handle, systab);
     return VD_SUCCESS;
 }
@@ -159,5 +152,5 @@ efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
     }
 
     vdboot_shutdown();
-    return EFI_SUCCESS;
+    return VD_IS_ERROR(status) ? EFI_LOAD_ERROR : EFI_SUCCESS;
 }

@@ -116,17 +116,22 @@ VD_STATUS vd_fat32_init(Fat32Context *ctx, VDBlockDevice *blk_dev,
 {
     VD_STATUS status;
     vd_u32 fat_size;
+    vd_u8 sector[VD_SECTOR_SIZE];
 
     ctx->blk_dev = blk_dev;
 
-    status = vdisk_read(blk_dev->disk, partition_lba, 1, &ctx->bpb);
+    if (blk_dev->disk->sector_size != sizeof(sector))
+        return VD_ERR_UNSUPPORTED;
+
+    status = vdisk_read(blk_dev->disk, partition_lba, 1, sector);
     if (VD_IS_ERROR(status))
         return status;
 
-    vd_u16 sig = vd_le16(*(vd_u16 *)((vd_u8 *)&ctx->bpb + 510));
+    vd_u16 sig = sector[510] | ((vd_u16)sector[511] << 8);
     if (sig != FAT32_SIGNATURE)
         return VD_ERR_FORMAT;
 
+    vd_memcpy(&ctx->bpb, sector, sizeof(ctx->bpb));
     ctx->sectors_per_cluster = ctx->bpb.sectors_per_cluster;
     ctx->cluster_size = ctx->sectors_per_cluster * vd_le16(ctx->bpb.bytes_per_sector);
 

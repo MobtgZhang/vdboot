@@ -27,9 +27,6 @@
 #define VDBOOT_VERSION_STRING   L"0.1.0"
 
 extern EFI_HANDLE               gImageHandle;
-extern EFI_SYSTEM_TABLE         *gST;
-extern EFI_BOOT_SERVICES        *gBS;
-extern EFI_RUNTIME_SERVICES     *gRT;
 
 VD_STATUS vdboot_init(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab);
 VD_STATUS vdboot_run(void);
