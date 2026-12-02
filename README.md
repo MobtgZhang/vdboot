@@ -1,143 +1,32 @@
-# vdboot - Virtual Disk Boot Loader
+# vdboot
 
-A UEFI-native virtual disk boot loader that can mount and boot operating systems
-from virtual disk images (VMDK, VHD, VDI, QCOW2) at boot time.
+vdboot 在 x86_64 UEFI 上用独立的 GRUB EFI 程序启动磁盘镜像中的 Linux，也可以从同一菜单启动 Windows Boot Manager 和 FreeBSD `loader.efi`。
 
-## Features
+| 系统 | 启动方式 | 验证范围 |
+| --- | --- | --- |
+| Linux | GRUB 从 raw 镜像读取内核和 initramfs，Linux 从同一镜像挂载根文件系统 | QEMU/OVMF 进入镜像中的用户态 |
+| Windows | 从 ESP 启动 Windows Boot Manager，原生 VHDX 由 Microsoft BCD 配置 | QEMU/OVMF 验证 EFI 交接 |
+| FreeBSD | 从可见磁盘的 ESP 启动 FreeBSD EFI loader | QEMU/OVMF 启动 FreeBSD 14.4 amd64 安装介质 |
 
-- **Virtual Disk Format Support**: VHD (Fixed/Dynamic/Differencing), VMDK,
-  VDI, QCOW2 (with snapshot chain and compression)
-- **UEFI Native**: Runs as a standard UEFI application, no CSM required
-- **Multi-Architecture**: x86_64, AArch64, RISC-V 64, LoongArch64, MIPS64EL
-- **OS Support**: Linux (EFI stub), Windows Vista+, FreeBSD
-- **Block I/O Emulation**: Exposes virtual disks as standard UEFI block devices
-- **Snapshot Chain**: Full support for differencing/snapshot disk chains
-- **Configuration**: Simple INI-based configuration file
+当前平台为 **x86_64 UEFI**。扩展其他架构时，在 `mk/platform/` 增加平台定义和对应的固件启动测试。默认 EFI 程序未签名，需要关闭 Secure Boot 或另行建立签名和信任链。
 
-## Supported Architectures
+## 快速开始
 
-| Architecture | Status | UEFI Firmware | QEMU Target |
-|-------------|--------|---------------|-------------|
-| x86_64 | Stable | OVMF | `qemu-system-x86_64` |
-| AArch64 | Supported | AAVMF / EDK2 | `qemu-system-aarch64` |
-| RISC-V 64 | Supported | EDK2-RISCV | `qemu-system-riscv64` |
-| LoongArch64 | Supported | EDK2-LoongArch | `qemu-system-loongarch64` |
-| MIPS64EL | Experimental | EDK2-MIPS (limited) | `qemu-system-mips64el` |
+在 Debian 或 Ubuntu 主机上运行：
 
-## Project Structure
-
-```
-vdboot/
-├── src/
-│   ├── boot/       UEFI entry point and boot manager
-│   ├── include/    Public headers and type definitions
-│   │   └── vdboot/
-│   │       ├── arch.h      Architecture-specific definitions
-│   │       ├── types.h     Fundamental types
-│   │       └── ...
-│   ├── vdisk/      Virtual disk format drivers
-│   ├── blockio/    UEFI Block I/O protocol emulation
-│   ├── fs/         File system drivers (FAT32, ext4)
-│   ├── loader/     OS-specific loaders
-│   ├── config/     Configuration file parser
-│   └── lib/        Common utility library
-├── build/          Build scripts and toolchain config
-├── docs/           Project documentation
-├── scripts/        Build and test scripts (multi-arch)
-└── idea/           Design notes and brainstorming
-```
-
-## Building
-
-### Prerequisites
-
-- GCC (native or cross-compiler for target architecture)
-- GNU Make
-- gnu-efi development headers and libraries
-- QEMU + UEFI firmware (for testing)
-
-### Build Commands
-
-```bash
-# Build for x86_64 (default)
+```sh
+sudo apt install make python3 grub-common grub-efi-amd64-bin qemu-utils efibootmgr
 make
-
-# Build for AArch64 (cross-compile)
-make ARCH=aarch64 CROSS_COMPILE=1
-
-# Build for RISC-V 64 (cross-compile)
-make ARCH=riscv64 CROSS_COMPILE=1
-
-# Build for LoongArch64 (cross-compile)
-make ARCH=loongarch64 CROSS_COMPILE=1
-
-# Build with debug symbols
-make DEBUG=1
-
-# Run in QEMU for testing
-make run
-
-# Test other architectures in QEMU
-make ARCH=aarch64 run
-
-# Clean build artifacts
-make clean
+cp examples/vdboot.ini vdboot.ini
 ```
 
-### Install Dependencies
+在镜像内的 Linux 中安装 vdboot 的 initramfs hook 并重建 initramfs。关机后准备 raw 镜像，修改 `vdboot.ini` 中的 UUID、分区和文件路径，再部署到 ESP：
 
-```bash
-# x86_64 (Debian/Ubuntu)
-./scripts/build.sh setup
-
-# AArch64 cross-compile toolchain
-./scripts/build.sh setup aarch64
-
-# All architectures
-./scripts/build.sh setup-all
+```sh
+tools/vdboot-prepare guest.qcow2 /mnt/images/linux.raw
+sudo tools/vdboot-install --esp /boot/efi --config vdboot.ini
 ```
 
-## Configuration
+完整的镜像准备与部署步骤见[使用指南](docs/usage.md)。[构建指南](docs/building.md)提供依赖和 QEMU 命令，[架构说明](docs/architecture.md)和[开发指南](docs/development.md)说明平台边界和新增架构的要求，[镜像格式说明](docs/formats.md)列出可离线转换的格式。
 
-Create `vdboot.ini` on your EFI System Partition:
-
-```ini
-[general]
-timeout = 5
-default = linux-qcow2
-
-[entry:linux-qcow2]
-type = linux
-disk = /images/ubuntu.qcow2
-kernel = /boot/vmlinuz
-initrd = /boot/initrd.img
-cmdline = root=/dev/sda1 ro quiet
-
-[entry:windows-vhd]
-type = windows
-disk = /images/win10.vhd
-
-[entry:freebsd-vdi]
-type = freebsd
-disk = /images/freebsd.vdi
-loader = /boot/loader.efi
-```
-
-## Documentation
-
-- [Architecture Design](docs/architecture.md) - System architecture and multi-arch design
-- [Building Guide](docs/building.md) - Build instructions for all architectures
-- [Development Guide](docs/development.md) - Developer guide and coding conventions
-- [Virtual Disk Formats](docs/formats.md) - VHD/VMDK/VDI/QCOW2 technical reference
-- [Usage Guide](docs/usage.md) - Installation and configuration guide
-
-## License
-
-GPLv3 - See [COPYING](COPYING) for details.
-
-## References
-
-- [GRUB 2](https://github.com/rhboot/grub2) - Boot loader architecture reference
-- [TianoCore EDK2](https://github.com/tianocore/edk2) - UEFI development kit
-- [gnu-efi](https://sourceforge.net/projects/gnu-efi/) - UEFI application development
-- [QEMU block/qcow2.c](https://github.com/qemu/qemu) - QCOW2 format reference
+许可证见 [LICENSE](LICENSE)。

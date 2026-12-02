@@ -1,236 +1,47 @@
 # 使用指南
 
-## 安装
+## Linux 镜像启动
 
-### 1. 编译 vdboot
+1. 先在镜像内安装 Debian 或 Ubuntu。确保镜像里已有配套的内核和 `initramfs-tools`。在该系统中准备本仓库，执行 `sudo make install-initramfs` 和 `sudo update-initramfs -u -k all`。如果镜像使用独立 `/boot`，重建时先挂载它。把 `/etc/fstab` 中的分区引用设为 `UUID=` 等稳定标识，镜像启动后磁盘设备名会变为 `/dev/loopNpM`。
+2. 关闭镜像内的系统和所有使用该镜像的虚拟机。若镜像是 QCOW2、VHD/VHDX、VMDK 或 VDI，按[格式说明](formats.md)转换为 raw。将 raw 文件放在 GRUB 和 initramfs 都能读取的宿主卷上。可选择 ext4 宿主卷存放大于 4 GiB 的镜像。
+3. 复制[示例配置](../examples/vdboot.ini)。用 `blkid` 取宿主文件系统的 UUID，填入 `volume_uuid`。用镜像内部 Linux 的 `findmnt -no UUID /` 或 `blkid` 获取客体根文件系统 UUID，填入 `cmdline` 的 `root=UUID=…`。运行 `fdisk -l` 检查镜像分区表。`partition` 选择存放内核和 initramfs 的分区，使用 GRUB 编号（如 `gpt2` 或 `msdos1`）。如果 raw 文件直接承载文件系统，省略 `partition`。`kernel` 和 `initrd` 都相对于该分区根目录，注意选择匹配的版本。
+4. 用 `sudo tools/vdboot-install --esp /boot/efi --config vdboot.ini` 安装。固件启动 `vdboot` 后，从 GRUB 菜单选择相应条目。
 
-```bash
-# x86_64（默认）
-make
+`disk` 是宿主卷根目录下的路径，Linux 镜像路径可使用字母、数字及 `._/+@=-`。镜像内核分区使用 GRUB 可读的文件系统，宿主卷需由 initramfs 中的驱动支持。随附 hook 纳入 ext4、VFAT 和 loop 驱动。使用其他宿主文件系统或特殊磁盘控制器时，需在客体的 `/etc/initramfs-tools/modules` 中加入相应模块并重建 initramfs。磁盘镜像使用 512 字节逻辑扇区。宿主卷和已连接的其他磁盘应使用不同的文件系统 UUID。
 
-# 其他架构（交叉编译）
-make ARCH=aarch64 CROSS_COMPILE=1
-make ARCH=riscv64 CROSS_COMPILE=1
-make ARCH=loongarch64 CROSS_COMPILE=1
-```
+`image_mode` 默认 `rw`。使用 `image_mode=ro` 时，在 `cmdline` 同时指定 `ro`，确保客体能够以只读根文件系统运行，并在切换模式前正常关闭客体系统。只读 loop 设备无法执行需要写入的文件系统日志恢复。可写模式下，宿主卷和镜像需保持可写，启动后的写入会修改 raw 文件。
 
-### 2. 部署到 EFI 系统分区
+## Windows
 
-将 `build/vdboot.efi` 复制到 ESP，使用对应架构的标准文件名：
-
-**x86_64:**
-```bash
-sudo mount /dev/sdX1 /mnt/esp
-sudo mkdir -p /mnt/esp/EFI/vdboot
-sudo cp build/vdboot.efi /mnt/esp/EFI/vdboot/
-sudo cp examples/vdboot.ini /mnt/esp/EFI/vdboot/
-```
-
-**AArch64 (ARM 服务器/开发板):**
-```bash
-sudo mount /dev/mmcblk0p1 /mnt/esp
-sudo mkdir -p /mnt/esp/EFI/vdboot
-sudo cp build/vdboot.efi /mnt/esp/EFI/vdboot/
-```
-
-**RISC-V 64:**
-```bash
-sudo mount /dev/sdX1 /mnt/esp
-sudo mkdir -p /mnt/esp/EFI/vdboot
-sudo cp build/vdboot.efi /mnt/esp/EFI/vdboot/
-```
-
-### 3. 注册 UEFI 启动项
-
-```bash
-sudo efibootmgr --create --disk /dev/sdX --part 1 \
-    --label "vdboot" \
-    --loader '\EFI\vdboot\vdboot.efi'
-```
-
-### 4. 作为默认引导器安装（可选）
-
-将 vdboot 安装为默认 UEFI 引导文件：
-
-| 架构 | 默认引导路径 |
-|------|------------|
-| x86_64 | `\EFI\BOOT\BOOTX64.EFI` |
-| AArch64 | `\EFI\BOOT\BOOTAA64.EFI` |
-| RISC-V 64 | `\EFI\BOOT\BOOTRISCV64.EFI` |
-| LoongArch64 | `\EFI\BOOT\BOOTLOONGARCH64.EFI` |
-
-```bash
-# x86_64 示例
-sudo mkdir -p /mnt/esp/EFI/BOOT
-sudo cp build/vdboot.efi /mnt/esp/EFI/BOOT/BOOTX64.EFI
-
-# AArch64 示例
-sudo cp build/vdboot.efi /mnt/esp/EFI/BOOT/BOOTAA64.EFI
-```
-
-## 配置文件
-
-配置文件位于 `\EFI\vdboot\vdboot.ini`，使用 INI 格式。
-
-### 全局设置
+Windows 条目使用 Microsoft Boot Manager 所在 ESP 的文件系统 UUID。默认加载 `/EFI/Microsoft/Boot/bootmgfw.efi`。
 
 ```ini
-[general]
-timeout = 5          ; 菜单等待秒数（0 = 直接启动默认项）
-default = my-linux   ; 默认启动项名称
-```
-
-### Linux 启动项
-
-```ini
-[entry:my-linux]
-type = linux
-disk = \images\ubuntu-22.04.qcow2
-kernel = \boot\vmlinuz
-initrd = \boot\initrd.img
-cmdline = root=/dev/sda1 ro quiet splash
-```
-
-参数说明：
-- `type`: 必须为 `linux`
-- `disk`: 虚拟磁盘文件路径（相对于 ESP 根目录）
-- `kernel`: Linux 内核路径（需要 EFI stub 支持）
-- `initrd`: initramfs 路径（可选）
-- `cmdline`: 内核命令行参数
-
-> Linux 的 EFI stub 内核在所有支持的架构上工作方式一致。
-> AArch64/RISC-V/LoongArch 上的内核均内置 EFI stub 支持。
-
-### Windows 启动项
-
-```ini
-[entry:win10]
+[entry:windows]
 type = windows
-disk = \images\windows10.vhd
-loader = \EFI\Microsoft\Boot\bootmgfw.efi
+efi_uuid = 1A2B-3C4D
 ```
 
-参数说明：
-- `type`: 必须为 `windows`
-- `disk`: VHD/VHDX 虚拟磁盘（Windows Boot Manager 原生支持 VHD）
-- `loader`: Windows Boot Manager 路径（可选，默认自动搜索）
+原生 VHDX 启动需要先用 Windows 部署工具准备支持原生启动的 Windows 映像，再在 Microsoft BCD 中为该 VHDX 建立启动项。若同时设置 `disk = /Windows/guest.vhdx` 和 `volume_uuid`，GRUB 会在交接前检查 VHDX 文件是否存在。实际选择哪个 Windows 系统由 BCD 决定。配置工具也接受 `.vhd` 路径，能否启动取决于 Windows 版本和 BCD 配置。
 
-> 注意：Windows UEFI 引导目前仅支持 x86_64 和 AArch64 架构。
+创建 VHDX、应用 Windows 映像与设置 BCD 的步骤见 [Microsoft 原生 VHDX 启动指南](https://learn.microsoft.com/windows-hardware/manufacture/desktop/boot-to-vhd--native-boot--add-a-virtual-hard-disk-to-the-boot-menu)。
 
-### FreeBSD 启动项
+## FreeBSD
+
+使用 UEFI 和 FreeBSD 内核都能看到的磁盘，并在该磁盘的 ESP 上提供 FreeBSD `loader.efi`。填入实际 ESP 的文件系统 UUID，默认 loader 路径为 `/efi/freebsd/loader.efi`。对于官方 amd64 memstick 介质，使用 `loader = /EFI/BOOT/BOOTX64.EFI`。
 
 ```ini
 [entry:freebsd]
 type = freebsd
-disk = \images\freebsd-14.vdi
-loader = \boot\loader.efi
+efi_uuid = 5E6F-7A8B
+loader = /efi/freebsd/loader.efi
 ```
 
-参数说明：
-- `type`: 必须为 `freebsd`
-- `disk`: 虚拟磁盘文件
-- `loader`: FreeBSD loader 路径（可选，默认自动搜索）
+在 QEMU 中可以把 FreeBSD raw 镜像连接成独立的虚拟磁盘。将镜像作为普通文件存放在宿主卷上的 FreeBSD 启动目前不可用。
 
-> FreeBSD 支持 x86_64、AArch64 和 RISC-V 64 架构的 UEFI 引导。
+## ESP 和菜单维护
 
-## 虚拟磁盘格式支持
-
-### VHD (Virtual Hard Disk)
-
-| 子类型 | 读取 | 写入 | 差分链 |
-|--------|------|------|--------|
-| Fixed | ✅ | ✅ | N/A |
-| Dynamic | ✅ | ❌ | N/A |
-| Differencing | ✅ | ❌ | ✅ |
-
-### VMDK (VMware)
-
-| 子类型 | 读取 | 写入 |
-|--------|------|------|
-| Monolithic Sparse | ✅ | ❌ |
-| Monolithic Flat | ❌ | ❌ |
-
-### VDI (VirtualBox)
-
-| 子类型 | 读取 | 写入 | 差分链 |
-|--------|------|------|--------|
-| Dynamic | ✅ | ❌ | N/A |
-| Fixed | ✅ | ❌ | N/A |
-| Diff | ✅ | ❌ | ✅ |
-
-### QCOW2 (QEMU)
-
-| 特性 | 支持 |
-|------|------|
-| v2/v3 基础读取 | ✅ |
-| L1/L2 表查找 | ✅ |
-| Backing file 链 | ✅（需手动配置） |
-| 压缩簇 (zlib) | ❌（计划中） |
-| 加密 | ❌ |
-
-## 架构支持矩阵
-
-| 操作系统 | x86_64 | AArch64 | RISC-V 64 | LoongArch64 | MIPS64EL |
-|---------|--------|---------|-----------|-------------|----------|
-| Linux | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Windows | ✅ | ✅ | ❌ | ❌ | ❌ |
-| FreeBSD | ✅ | ✅ | ✅ | ❌ | ❌ |
-
-> MIPS64EL 架构的 UEFI 支持是实验性的，可能需要特定的固件版本。
-
-## 启动菜单
-
-当配置了多个启动项且 `timeout > 0` 时，vdboot 会显示启动菜单：
-
-```
-vdboot 0.1.0 - Virtual Disk Boot Loader [aarch64]
-
-Select a boot entry (Up/Down to navigate, Enter to boot):
-
- > [Linux] my-linux - \images\ubuntu-22.04.qcow2
-   [Windows] win10 - \images\windows10.vhd
-   [FreeBSD] freebsd - \images\freebsd-14.vdi
-
-Timeout: 5 seconds | Press ESC to cancel
-```
-
-操作：
-- **↑↓** 方向键选择启动项
-- **Enter** 确认启动
-- **ESC** 取消
-- 超时后自动启动默认项
-
-## 故障排除
-
-### vdboot 无法加载
-
-1. 检查 Secure Boot 是否关闭（vdboot 未签名）
-2. 确认 ESP 分区格式为 FAT32
-3. 确认文件路径正确（注意使用 `\` 而非 `/`）
-4. **确认使用了正确架构的 EFI 文件**（如 AArch64 需要 `BOOTAA64.EFI`）
-
-### 虚拟磁盘无法识别
-
-1. 确认磁盘格式为支持的类型
-2. 检查文件是否损坏
-3. 开启 DEBUG 模式查看详细错误：`make DEBUG=1`
-
-### 操作系统无法启动
-
-1. Linux: 确认内核支持 EFI stub（`CONFIG_EFI_STUB=y`）
-2. Windows: 确认 VHD 包含完整的 EFI 系统分区
-3. FreeBSD: 确认 loader.efi 版本兼容
-4. **确认操作系统支持当前架构**（如 Windows 仅支持 x86_64/AArch64）
-
-### 多架构相关问题
-
-1. **交叉编译失败**：检查是否安装了对应架构的交叉编译器和 gnu-efi 库
-2. **QEMU 无法启动**：检查是否安装了对应架构的 QEMU 和 UEFI 固件
-3. **EFI 文件未被识别**：确认使用了正确的架构引导文件名
-
-| 架构 | 检查 QEMU 命令 | 检查固件 |
-|------|---------------|---------|
-| x86_64 | `which qemu-system-x86_64` | `ls /usr/share/OVMF/` |
-| AArch64 | `which qemu-system-aarch64` | `ls /usr/share/AAVMF/` |
-| RISC-V 64 | `which qemu-system-riscv64` | `ls /usr/share/qemu/edk2-riscv*` |
-| LoongArch64 | `which qemu-system-loongarch64` | `ls /usr/share/qemu/edk2-loongarch*` |
+- 第一次安装用 `--config` 提供 INI。安装器写入 `EFI/vdboot/vdboot.efi` 和 `EFI/vdboot/grub.cfg`。升级 EFI 时可省略 `--config`，复用已有菜单。
+- `--no-bootnumber` 只写 ESP，适合手动注册 EFI 程序。`--removable` 额外安装 `EFI/BOOT/BOOTX64.EFI`，无需写入固件变量；只有明确传入 `--force` 才会覆盖不同的回退程序。
+- `--dry-run` 显示将要执行的操作。`tools/vdboot-mkconfig vdboot.ini -o grub.cfg` 可单独生成菜单，`grub-script-check grub.cfg` 检查语法。
+- `[general]` 中 `default` 写条目 ID，`timeout=0` 立即启动默认项，`timeout=-1` 等待手动选择。`serial=true` 启用 115200 波特率的串口菜单。
+- GRUB 报找不到内核或 initramfs 时，核对宿主 UUID、镜像路径、镜像分区和文件名。Linux 进入 initramfs 后若找不到根卷，检查启动日志中的 `vdboot:` 消息、客体 initramfs 是否包含 hook，以及根文件系统 UUID。
